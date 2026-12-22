@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createIdempotentExecutor } from "../examples/idempotency/idempotency.js";
 import { pageAfter } from "../examples/cursor-pagination/cursor-pagination.js";
-import { createLogicalClock } from "../examples/clock-skew/clock-skew.js";
+import { createLogicalClock, compareStamps } from "../examples/clock-skew/clock-skew.js";
 import { createStore } from "../examples/transactional-outbox/outbox.js";
 import { createBoundedQueue } from "../examples/backpressure/bounded-queue.js";
 import { createPool } from "../examples/connection-pooling/pool.js";
@@ -33,6 +33,49 @@ test("logical clock orders receive after send", () => {
   const b = createLogicalClock();
   const sent = a.tick();
   assert.ok(b.observe(sent) > sent);
+});
+
+test("causal chain stays ordered across three nodes", () => {
+  const a = createLogicalClock("a");
+  const b = createLogicalClock("b");
+  const c = createLogicalClock("c");
+  const sentByA = a.tick();
+  const receivedByB = b.observe(sentByA);
+  const forwardedByB = b.tick();
+  const receivedByC = c.observe(forwardedByB);
+  assert.ok(sentByA < receivedByB);
+  assert.ok(receivedByB < forwardedByB);
+  assert.ok(forwardedByB < receivedByC);
+});
+
+test("observing an older timestamp never moves time backwards", () => {
+  const clock = createLogicalClock("a");
+  clock.tick();
+  clock.tick();
+  const before = clock.now();
+  const after = clock.observe(1);
+  assert.ok(after > before);
+});
+
+test("logical clock rejects invalid timestamps and node ids", () => {
+  const clock = createLogicalClock("a");
+  assert.throws(() => clock.observe(-1), TypeError);
+  assert.throws(() => clock.observe(1.5), TypeError);
+  assert.throws(() => clock.observe("3"), TypeError);
+  assert.throws(() => createLogicalClock(""), TypeError);
+});
+
+test("concurrent stamps tie-break deterministically by node id", () => {
+  const a = createLogicalClock("server-a");
+  const b = createLogicalClock("server-b");
+  const stampA = a.stamp();
+  const stampB = b.stamp();
+  assert.equal(stampA.counter, stampB.counter);
+  assert.ok(compareStamps(stampA, stampB) < 0);
+  assert.ok(compareStamps(stampB, stampA) > 0);
+  assert.equal(compareStamps(stampA, stampA), 0);
+  const sorted = [stampB, stampA].sort(compareStamps);
+  assert.deepEqual(sorted, [stampA, stampB]);
 });
 
 test("outbox relays every event exactly once", () => {
