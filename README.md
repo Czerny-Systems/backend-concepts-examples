@@ -1,0 +1,37 @@
+# Backend Concepts Examples
+
+Runnable code examples for the daily backend engineering articles published by
+[Czerny Systems](https://www.czernysystems.com). Each example is small, tested,
+and dependency free, so you can read the idea in minutes and run it with nothing
+but Node.js.
+
+## Examples
+
+| Concept | What it shows | Run |
+| --- | --- | --- |
+| [Idempotency](examples/idempotency/) | Safe retries with idempotency keys, so a repeated request never charges twice | `node examples/idempotency/demo.js` |
+| [Transactional Outbox](examples/transactional-outbox/) | Writing state and events atomically, then relaying events reliably | `node examples/transactional-outbox/demo.js` |
+| [Backpressure](examples/backpressure/) | A bounded queue that slows producers instead of falling over | `node examples/backpressure/demo.js` |
+| [Connection Pooling](examples/connection-pooling/) | Reusing a fixed pool of expensive connections under load | `node examples/connection-pooling/demo.js` |
+| [Cursor Pagination](examples/cursor-pagination/) | Stable paging through changing data without offsets drifting | `node examples/cursor-pagination/demo.js` |
+| [Clock Skew](examples/clock-skew/) | Why wall clocks disagree, and how logical timestamps keep order | `node examples/clock-skew/demo.js` |
+
+## Run the tests
+
+```bash
+node --test
+```
+
+Every example ships with tests. No dependencies to install.
+
+## About
+
+Built by Jerathel Czerny, founder of Czerny Systems, a software engineering
+firm in Derry, New Hampshire building custom web applications, mobile apps,
+cloud architecture, and API integrations.
+
+- Website: https://www.czernysystems.com
+- LinkedIn: https://www.linkedin.com/company/czerny-systems
+- GitHub: https://github.com/Czerny-Systems
+
+New examples land with each daily article. Star the repo to follow along.
