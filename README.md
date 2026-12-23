@@ -16,6 +16,8 @@ but Node.js.
 | [Cursor Pagination](examples/cursor-pagination/) | Stable paging through changing data without offsets drifting | `node examples/cursor-pagination/demo.js` |
 | [Clock Skew](examples/clock-skew/) | Why wall clocks disagree, and how logical timestamps keep order | `node examples/clock-skew/demo.js` |
 
+| [Expand and Contract Migrations](examples/expand-contract-migrations/) | Renaming a column in safe steps old and new code both survive | `node examples/expand-contract-migrations/demo.js` |
+
 ## Run the tests
 
 ```bash

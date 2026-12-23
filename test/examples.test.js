@@ -6,6 +6,7 @@ import { createLogicalClock, compareStamps } from "../examples/clock-skew/clock-
 import { createStore } from "../examples/transactional-outbox/outbox.js";
 import { createBoundedQueue } from "../examples/backpressure/bounded-queue.js";
 import { createPool } from "../examples/connection-pooling/pool.js";
+import { createMigration } from "../examples/expand-contract-migrations/expand-contract.js";
 
 test("idempotent retry runs the operation once", async () => {
   const execute = createIdempotentExecutor();
@@ -106,4 +107,69 @@ test("pool lends, waits, and reuses connections", async () => {
   pool.release(first);
   const second = await waiting;
   assert.equal(second.id, first.id);
+});
+
+test("expand and contract renames a column without breaking old readers", () => {
+  const m = createMigration({
+    oldColumn: "name",
+    newColumn: "full_name",
+    rows: [{ id: 1, name: "Ada" }, { id: 2, name: "Grace" }],
+  });
+  assert.equal(m.read(1), "Ada");
+  m.expand();
+  assert.deepEqual(m.rows()[0], { id: 1, name: "Ada", full_name: null });
+  assert.equal(m.read(1), "Ada");
+  m.write(2, "Grace Hopper");
+  m.insert(3, "Edsger");
+  assert.deepEqual(m.rows()[1], { id: 2, name: "Grace Hopper", full_name: "Grace Hopper" });
+  assert.equal(m.backfillBatch(10), 1);
+  assert.equal(m.phase(), "backfilled");
+  assert.deepEqual(m.verify(), []);
+  m.switchReads();
+  assert.equal(m.read(2), "Grace Hopper");
+  m.contract();
+  assert.deepEqual(m.rows()[0], { id: 1, full_name: "Ada" });
+  m.write(1, "Ada Lovelace");
+  assert.equal(m.read(1), "Ada Lovelace");
+});
+
+test("migration refuses to skip steps", () => {
+  const m = createMigration({ oldColumn: "a", newColumn: "b", rows: [{ id: 1, a: "x" }] });
+  assert.throws(() => m.contract(), /cannot contract/);
+  assert.throws(() => m.switchReads(), /cannot switch reads/);
+  assert.throws(() => m.verify(), /cannot verify/);
+  m.expand();
+  assert.throws(() => m.expand(), /cannot expand/);
+  assert.throws(() => m.contract(), /cannot contract/);
+});
+
+test("batched backfill makes progress and is safe to re-run", () => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `n${i + 1}` }));
+  const m = createMigration({ oldColumn: "name", newColumn: "full_name", rows });
+  m.expand();
+  assert.equal(m.backfillBatch(2), 2);
+  assert.equal(m.phase(), "expanded");
+  assert.equal(m.backfillBatch(2), 2);
+  assert.equal(m.backfillBatch(2), 1);
+  assert.equal(m.phase(), "backfilled");
+  assert.equal(m.backfillBatch(2), 0);
+  assert.throws(() => m.backfillBatch(0), TypeError);
+});
+
+test("reads can flip back after switching because dual writes continued", () => {
+  const m = createMigration({ oldColumn: "name", newColumn: "full_name", rows: [{ id: 1, name: "Ada" }] });
+  m.expand();
+  m.backfillBatch(1);
+  m.verify();
+  m.switchReads();
+  m.write(1, "Ada Lovelace");
+  m.switchReadsBack();
+  assert.equal(m.read(1), "Ada Lovelace");
+  m.switchReads();
+  assert.equal(m.read(1), "Ada Lovelace");
+});
+
+test("migration rejects invalid column names", () => {
+  assert.throws(() => createMigration({ oldColumn: "", newColumn: "b" }), TypeError);
+  assert.throws(() => createMigration({ oldColumn: "a", newColumn: "a" }), TypeError);
 });
