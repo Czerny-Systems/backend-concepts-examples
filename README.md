@@ -15,8 +15,8 @@ but Node.js.
 | [Connection Pooling](examples/connection-pooling/) | Reusing a fixed pool of expensive connections under load | `node examples/connection-pooling/demo.js` |
 | [Cursor Pagination](examples/cursor-pagination/) | Stable paging through changing data without offsets drifting | `node examples/cursor-pagination/demo.js` |
 | [Clock Skew](examples/clock-skew/) | Why wall clocks disagree, and how logical timestamps keep order | `node examples/clock-skew/demo.js` |
-
 | [Expand and Contract Migrations](examples/expand-contract-migrations/) | Renaming a column in safe steps old and new code both survive | `node examples/expand-contract-migrations/demo.js` |
+| [Retry Jitter](examples/retry-jitter/) | Spreading retries out so clients stop storming a recovering service in step | `node examples/retry-jitter/demo.js` |
 
 ## Run the tests
 

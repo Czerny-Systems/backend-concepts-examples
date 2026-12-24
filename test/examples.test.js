@@ -7,6 +7,15 @@ import { createStore } from "../examples/transactional-outbox/outbox.js";
 import { createBoundedQueue } from "../examples/backpressure/bounded-queue.js";
 import { createPool } from "../examples/connection-pooling/pool.js";
 import { createMigration } from "../examples/expand-contract-migrations/expand-contract.js";
+import {
+  backoffCap,
+  fullJitter,
+  equalJitter,
+  decorrelatedJitter,
+  createRetryPolicy,
+  createSeededRandom,
+  simulateRetryStorm,
+} from "../examples/retry-jitter/retry-jitter.js";
 
 test("idempotent retry runs the operation once", async () => {
   const execute = createIdempotentExecutor();
@@ -172,4 +181,81 @@ test("reads can flip back after switching because dual writes continued", () => 
 test("migration rejects invalid column names", () => {
   assert.throws(() => createMigration({ oldColumn: "", newColumn: "b" }), TypeError);
   assert.throws(() => createMigration({ oldColumn: "a", newColumn: "a" }), TypeError);
+});
+
+test("backoff cap doubles each attempt and clamps at the maximum", () => {
+  const config = { baseMs: 100, maxMs: 1_000 };
+  assert.equal(backoffCap(0, config), 100);
+  assert.equal(backoffCap(1, config), 200);
+  assert.equal(backoffCap(2, config), 400);
+  assert.equal(backoffCap(10, config), 1_000);
+  assert.throws(() => backoffCap(-1, config), TypeError);
+});
+
+test("each jitter strategy stays inside its bounds", () => {
+  const random = createSeededRandom(99);
+  for (let i = 0; i < 1_000; i += 1) {
+    const full = fullJitter(800, random);
+    assert.ok(full >= 0 && full <= 800);
+    const equal = equalJitter(800, random);
+    assert.ok(equal >= 400 && equal <= 800);
+    const decorrelated = decorrelatedJitter(300, { baseMs: 100, maxMs: 5_000 }, random);
+    assert.ok(decorrelated >= 100 && decorrelated <= 900);
+  }
+  // The maximum still wins when the previous sleep was already large.
+  assert.ok(decorrelatedJitter(10_000, { baseMs: 100, maxMs: 5_000 }, () => 1) <= 5_000);
+});
+
+test("seeded random is reproducible", () => {
+  const a = createSeededRandom(42);
+  const b = createSeededRandom(42);
+  assert.deepEqual([a(), a(), a()], [b(), b(), b()]);
+});
+
+test("policy stops at the attempt limit and the total time budget", () => {
+  const policy = createRetryPolicy({
+    baseMs: 100,
+    maxMs: 1_000,
+    maxAttempts: 3,
+    maxTotalMs: 450,
+    random: () => 1,
+  });
+  assert.equal(policy.delayFor(0), 100);
+  assert.equal(policy.delayFor(1, { elapsedMs: 100 }), 200);
+  // 300 ms already spent, so a 400 ms wait breaks the 450 ms budget.
+  assert.equal(policy.delayFor(2, { elapsedMs: 300 }), null);
+  // The attempt limit stops retries even with budget to spare.
+  assert.equal(policy.delayFor(3, { elapsedMs: 0 }), null);
+});
+
+test("Retry-After is a floor, but never overrides the budget", () => {
+  const policy = createRetryPolicy({
+    baseMs: 100,
+    maxMs: 1_000,
+    maxAttempts: 5,
+    maxTotalMs: 1_000,
+    random: () => 0,
+  });
+  assert.equal(policy.delayFor(0, { retryAfterMs: 900 }), 900);
+  assert.equal(policy.delayFor(0, { elapsedMs: 200, retryAfterMs: 900 }), null);
+  assert.throws(() => policy.delayFor(0, { retryAfterMs: -5 }), TypeError);
+});
+
+test("policy rejects invalid configuration", () => {
+  assert.throws(() => createRetryPolicy({ baseMs: 0 }), TypeError);
+  assert.throws(() => createRetryPolicy({ baseMs: 500, maxMs: 100 }), TypeError);
+  assert.throws(() => createRetryPolicy({ strategy: "none" }), TypeError);
+  assert.throws(() => createRetryPolicy({ maxAttempts: -1 }), TypeError);
+});
+
+test("jitter spreads the storm instead of marching in step", () => {
+  const plain = simulateRetryStorm({ jitter: false, random: createSeededRandom(42) });
+  const jittered = simulateRetryStorm({ jitter: true, random: createSeededRandom(42) });
+  assert.equal(plain.totalRetries, jittered.totalRetries);
+  // Without jitter every client lands in the same bucket each wave.
+  assert.equal(plain.peakBucket, 1_000);
+  assert.equal(plain.bucketsUsed, 4);
+  // With jitter the peak a recovering service feels collapses.
+  assert.ok(jittered.peakBucket < plain.peakBucket / 4);
+  assert.ok(jittered.bucketsUsed > plain.bucketsUsed * 10);
 });
