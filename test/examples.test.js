@@ -259,3 +259,122 @@ test("jitter spreads the storm instead of marching in step", () => {
   assert.ok(jittered.peakBucket < plain.peakBucket / 4);
   assert.ok(jittered.bucketsUsed > plain.bucketsUsed * 10);
 });
+
+import { createCache, createSeededRandom as createCacheSeededRandom } from "../examples/cache-stampede/cache-stampede.js";
+
+test("a thousand concurrent misses coalesce into one load", async () => {
+  const cache = createCache({ ttlMs: 60_000, staleMs: 0 });
+  let loads = 0;
+  const loader = async () => {
+    loads += 1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return "payload";
+  };
+  const results = await Promise.all(
+    Array.from({ length: 1_000 }, () => cache.get("homepage", loader)),
+  );
+  assert.ok(results.every((value) => value === "payload"));
+  assert.equal(loads, 1);
+  assert.equal(cache.stats().coalesced, 999);
+  assert.equal(cache.stats().loads, 1);
+});
+
+test("without coalescing every miss rebuilds, which is the stampede", async () => {
+  const cache = createCache({ ttlMs: 60_000, staleMs: 0, coalesce: false });
+  let loads = 0;
+  const loader = async () => {
+    loads += 1;
+    return "payload";
+  };
+  await Promise.all(Array.from({ length: 100 }, () => cache.get("k", loader)));
+  assert.equal(loads, 100);
+});
+
+test("fresh hits never call the loader", async () => {
+  let clockMs = 0;
+  const cache = createCache({ ttlMs: 1_000, jitterRatio: 0, now: () => clockMs });
+  cache.set("k", "v");
+  clockMs = 999;
+  let loads = 0;
+  const value = await cache.get("k", async () => {
+    loads += 1;
+    return "other";
+  });
+  assert.equal(value, "v");
+  assert.equal(loads, 0);
+  assert.equal(cache.stats().fresh, 1);
+});
+
+test("stale values serve immediately while exactly one refresh runs", async () => {
+  let clockMs = 0;
+  const cache = createCache({ ttlMs: 1_000, staleMs: 5_000, jitterRatio: 0, now: () => clockMs });
+  cache.set("k", "old");
+  clockMs = 2_000;
+  let loads = 0;
+  let releaseRefresh;
+  const loader = () => {
+    loads += 1;
+    return new Promise((resolve) => {
+      releaseRefresh = () => resolve("new");
+    });
+  };
+  // Many stale reads, one background refresh, nobody waits for it.
+  const served = await Promise.all(Array.from({ length: 50 }, () => cache.get("k", loader)));
+  assert.ok(served.every((value) => value === "old"));
+  assert.equal(loads, 1);
+  assert.equal(cache.stats().stale, 50);
+  releaseRefresh();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(await cache.get("k", loader), "new");
+  assert.equal(loads, 1);
+});
+
+test("past the stale window a read waits for the rebuild", async () => {
+  let clockMs = 0;
+  const cache = createCache({ ttlMs: 1_000, staleMs: 5_000, jitterRatio: 0, now: () => clockMs });
+  cache.set("k", "old");
+  clockMs = 6_001;
+  const value = await cache.get("k", async () => "new");
+  assert.equal(value, "new");
+  assert.equal(cache.stats().rebuilt, 1);
+});
+
+test("a failed rebuild rejects every waiter and caches nothing", async () => {
+  const cache = createCache({ ttlMs: 60_000, staleMs: 0 });
+  let loads = 0;
+  const failing = async () => {
+    loads += 1;
+    throw new Error("database is down");
+  };
+  const waiters = Array.from({ length: 10 }, () => cache.get("k", failing));
+  const outcomes = await Promise.allSettled(waiters);
+  assert.ok(outcomes.every((outcome) => outcome.status === "rejected"));
+  assert.equal(loads, 1);
+  // The failure was not cached, so the next read tries again.
+  assert.equal(await cache.get("k", async () => "recovered"), "recovered");
+});
+
+test("TTL jitter spreads expiry times inside its bounds", () => {
+  const cache = createCache({
+    ttlMs: 3_600_000,
+    jitterRatio: 0.1,
+    now: () => 0,
+    random: createCacheSeededRandom(42),
+  });
+  const expiries = new Set();
+  for (let i = 0; i < 1_000; i += 1) {
+    cache.set(`key-${i}`, i);
+    const freshUntil = cache.freshUntil(`key-${i}`);
+    assert.ok(freshUntil >= 3_600_000 && freshUntil <= 3_960_000);
+    expiries.add(freshUntil);
+  }
+  // Warmed together, but they do not expire together.
+  assert.ok(expiries.size > 900);
+  assert.equal(cache.freshUntil("missing"), null);
+});
+
+test("cache rejects invalid configuration", () => {
+  assert.throws(() => createCache({ ttlMs: 0 }), TypeError);
+  assert.throws(() => createCache({ staleMs: -1 }), TypeError);
+  assert.throws(() => createCache({ jitterRatio: 2 }), TypeError);
+});

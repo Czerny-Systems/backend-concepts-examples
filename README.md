@@ -17,6 +17,7 @@ but Node.js.
 | [Clock Skew](examples/clock-skew/) | Why wall clocks disagree, and how logical timestamps keep order | `node examples/clock-skew/demo.js` |
 | [Expand and Contract Migrations](examples/expand-contract-migrations/) | Renaming a column in safe steps old and new code both survive | `node examples/expand-contract-migrations/demo.js` |
 | [Retry Jitter](examples/retry-jitter/) | Spreading retries out so clients stop storming a recovering service in step | `node examples/retry-jitter/demo.js` |
+| [Cache Stampede](examples/cache-stampede/) | One expired key, a thousand rebuilds, and the defences that stop the herd | `node examples/cache-stampede/demo.js` |
 
 ## Run the tests
 
