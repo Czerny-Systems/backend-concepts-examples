@@ -18,6 +18,7 @@ but Node.js.
 | [Expand and Contract Migrations](examples/expand-contract-migrations/) | Renaming a column in safe steps old and new code both survive | `node examples/expand-contract-migrations/demo.js` |
 | [Retry Jitter](examples/retry-jitter/) | Spreading retries out so clients stop storming a recovering service in step | `node examples/retry-jitter/demo.js` |
 | [Cache Stampede](examples/cache-stampede/) | One expired key, a thousand rebuilds, and the defences that stop the herd | `node examples/cache-stampede/demo.js` |
+| [Dead Letter Queues](examples/dead-letter-queues/) | Poison messages set aside intact after a retry limit, then replayed after the fix | `node examples/dead-letter-queues/demo.js` |
 
 ## Run the tests
 

@@ -378,3 +378,133 @@ test("cache rejects invalid configuration", () => {
   assert.throws(() => createCache({ staleMs: -1 }), TypeError);
   assert.throws(() => createCache({ jitterRatio: 2 }), TypeError);
 });
+
+import { createQueue } from "../examples/dead-letter-queues/dead-letter-queue.js";
+
+test("a poison message dead-letters after exactly the max receive count, evidence intact", async () => {
+  let clockMs = 0;
+  const queue = createQueue({ maxReceiveCount: 3, now: () => clockMs });
+  const id = queue.enqueue({ subject: "Missing recipient" });
+  let attempts = 0;
+  await queue.process(async () => {
+    attempts += 1;
+    clockMs += 1_000;
+    throw new Error("payload.to is required");
+  });
+  assert.equal(attempts, 3);
+  const [dead] = queue.dlqEntries();
+  assert.equal(dead.id, id);
+  assert.deepEqual(dead.payload, { subject: "Missing recipient" });
+  assert.equal(dead.attempts, 3);
+  assert.equal(dead.lastError, "payload.to is required");
+  assert.equal(dead.firstFailedAtMs, 1_000);
+  assert.equal(dead.deadLetteredAtMs, 3_000);
+  assert.equal(queue.stats().queueDepth, 0);
+  assert.equal(queue.stats().dlqDepth, 1);
+});
+
+test("healthy messages behind a poison message still process", async () => {
+  const queue = createQueue({ maxReceiveCount: 2 });
+  queue.enqueue({ poison: true });
+  queue.enqueue({ to: "ada@example.com" });
+  queue.enqueue({ to: "grace@example.com" });
+  const sent = [];
+  await queue.process(async (payload) => {
+    if (payload.poison) throw new Error("cannot process");
+    sent.push(payload.to);
+  });
+  assert.deepEqual(sent, ["ada@example.com", "grace@example.com"]);
+  assert.equal(queue.stats().processed, 2);
+  assert.equal(queue.stats().deadLettered, 1);
+});
+
+test("a transient failure recovers inside its attempt budget", async () => {
+  const queue = createQueue({ maxReceiveCount: 5 });
+  queue.enqueue({ to: "ada@example.com" });
+  let failuresLeft = 2;
+  await queue.process(async () => {
+    if (failuresLeft > 0) {
+      failuresLeft -= 1;
+      throw new Error("downstream timeout");
+    }
+  });
+  assert.equal(queue.stats().processed, 1);
+  assert.equal(queue.stats().failedAttempts, 2);
+  assert.equal(queue.stats().dlqDepth, 0);
+});
+
+test("DLQ stats report depth and the age of the oldest dead letter", async () => {
+  let clockMs = 10_000;
+  const queue = createQueue({ maxReceiveCount: 1, now: () => clockMs });
+  queue.enqueue({ n: 1 });
+  queue.enqueue({ n: 2 });
+  await queue.process(async () => {
+    throw new Error("broken");
+  });
+  clockMs += 60_000;
+  const stats = queue.stats();
+  assert.equal(stats.dlqDepth, 2);
+  assert.equal(stats.oldestDlqAgeMs, 60_000);
+  assert.equal(createQueue().stats().oldestDlqAgeMs, null);
+});
+
+test("replay succeeds after the bug is fixed", async () => {
+  const queue = createQueue({ maxReceiveCount: 2 });
+  queue.enqueue({ subject: "Missing recipient" });
+  await queue.process(async (payload) => {
+    if (!payload.to) throw new Error("payload.to is required");
+  });
+  assert.equal(queue.stats().dlqDepth, 1);
+  const sent = [];
+  const result = await queue.replay(async (payload) => {
+    sent.push(payload.to ?? "fallback@example.com");
+  });
+  assert.deepEqual(result, { succeeded: 1, returned: 0, remaining: 0 });
+  assert.deepEqual(sent, ["fallback@example.com"]);
+  assert.equal(queue.stats().replayed, 1);
+});
+
+test("replay returns to the DLQ when the bug is still there", async () => {
+  const queue = createQueue({ maxReceiveCount: 2 });
+  queue.enqueue({ poison: true });
+  const handler = async () => {
+    throw new Error("still broken");
+  };
+  await queue.process(handler);
+  const result = await queue.replay(handler);
+  assert.deepEqual(result, { succeeded: 0, returned: 1, remaining: 1 });
+  const [dead] = queue.dlqEntries();
+  assert.equal(dead.attempts, 2);
+  assert.equal(dead.lastError, "still broken");
+});
+
+test("batched replay respects its limit", async () => {
+  const queue = createQueue({ maxReceiveCount: 1 });
+  for (let i = 0; i < 5; i += 1) queue.enqueue({ n: i });
+  await queue.process(async () => {
+    throw new Error("broken");
+  });
+  const result = await queue.replay(async () => {}, { limit: 2 });
+  assert.deepEqual(result, { succeeded: 2, returned: 0, remaining: 3 });
+});
+
+test("DLQ inspection copies cannot mutate the stored evidence", async () => {
+  const queue = createQueue({ maxReceiveCount: 1 });
+  queue.enqueue({ to: "ada@example.com", tags: ["welcome"] });
+  await queue.process(async () => {
+    throw new Error("broken");
+  });
+  const [copy] = queue.dlqEntries();
+  copy.payload.to = "attacker@example.com";
+  copy.payload.tags.push("tampered");
+  const [fresh] = queue.dlqEntries();
+  assert.equal(fresh.payload.to, "ada@example.com");
+  assert.deepEqual(fresh.payload.tags, ["welcome"]);
+});
+
+test("queue rejects invalid configuration", async () => {
+  assert.throws(() => createQueue({ maxReceiveCount: 0 }), TypeError);
+  assert.throws(() => createQueue({ maxReceiveCount: 2.5 }), TypeError);
+  const queue = createQueue();
+  await assert.rejects(() => queue.replay(async () => {}, { limit: 0 }), TypeError);
+});
