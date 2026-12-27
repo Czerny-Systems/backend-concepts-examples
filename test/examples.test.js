@@ -508,3 +508,145 @@ test("queue rejects invalid configuration", async () => {
   const queue = createQueue();
   await assert.rejects(() => queue.replay(async () => {}, { limit: 0 }), TypeError);
 });
+
+import {
+  createLockService,
+  createFencedResource,
+} from "../examples/fencing-tokens/fencing-tokens.js";
+
+test("every lock grant carries a strictly increasing token", () => {
+  let clockMs = 0;
+  const lock = createLockService({ leaseMs: 1_000, now: () => clockMs });
+  const first = lock.acquire("worker-a");
+  assert.equal(first.token, 1);
+  assert.equal(lock.release(first), true);
+  // Even after a clean release the next token is higher, because the
+  // old owner may still be holding token 1 somewhere.
+  const second = lock.acquire("worker-b");
+  assert.equal(second.token, 2);
+  clockMs += 1_001;
+  const third = lock.acquire("worker-c");
+  assert.equal(third.token, 3);
+  assert.equal(lock.stats().grants, 3);
+  assert.equal(lock.stats().lastIssuedToken, 3);
+});
+
+test("acquisition is denied while a lease is valid, granted after expiry", () => {
+  let clockMs = 0;
+  const lock = createLockService({ leaseMs: 30_000, now: () => clockMs });
+  assert.notEqual(lock.acquire("worker-a"), null);
+  clockMs = 29_999;
+  assert.equal(lock.acquire("worker-b"), null);
+  clockMs = 30_000;
+  const takeover = lock.acquire("worker-b");
+  assert.equal(takeover.owner, "worker-b");
+  assert.equal(lock.stats().denied, 1);
+});
+
+test("fenced resource rejects a stale owner's write", () => {
+  let clockMs = 0;
+  const lock = createLockService({
+    leaseMs: 30_000,
+    initialToken: 40,
+    now: () => clockMs,
+  });
+  const resource = createFencedResource();
+  const leaseA = lock.acquire("worker-a");
+  assert.equal(leaseA.token, 41);
+  clockMs = 31_000; // A paused past its lease
+  const leaseB = lock.acquire("worker-b");
+  assert.equal(leaseB.token, 42);
+  assert.equal(
+    resource.write({ owner: "worker-b", token: leaseB.token, value: "fresh" })
+      .accepted,
+    true,
+  );
+  const stale = resource.write({
+    owner: "worker-a",
+    token: leaseA.token,
+    value: "stale",
+  });
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.highestTokenSeen, 42);
+  assert.deepEqual(resource.read(), {
+    value: "fresh",
+    lastWriter: "worker-b",
+    highestTokenSeen: 42,
+  });
+  assert.equal(resource.stats().rejectedWrites, 1);
+});
+
+test("the current owner may write repeatedly with its own token", () => {
+  const resource = createFencedResource();
+  assert.equal(resource.write({ owner: "a", token: 7, value: 1 }).accepted, true);
+  assert.equal(resource.write({ owner: "a", token: 7, value: 2 }).accepted, true);
+  assert.equal(resource.read().value, 2);
+  assert.equal(resource.stats().acceptedWrites, 2);
+});
+
+test("without fencing the same stale write lands on top", () => {
+  const resource = createFencedResource({ fencing: false });
+  resource.write({ owner: "worker-b", token: 42, value: "fresh" });
+  const stale = resource.write({ owner: "worker-a", token: 41, value: "stale" });
+  assert.equal(stale.accepted, true);
+  assert.equal(resource.read().value, "stale");
+  assert.equal(resource.read().lastWriter, "worker-a");
+});
+
+test("a stale owner cannot release or renew the new owner's lease", () => {
+  let clockMs = 0;
+  const lock = createLockService({ leaseMs: 1_000, now: () => clockMs });
+  const leaseA = lock.acquire("worker-a");
+  clockMs = 1_500;
+  const leaseB = lock.acquire("worker-b");
+  assert.equal(lock.release(leaseA), false);
+  assert.equal(lock.renew(leaseA), null);
+  assert.equal(lock.stats().currentOwner, "worker-b");
+  assert.equal(lock.release(leaseB), true);
+  assert.equal(lock.stats().held, false);
+});
+
+test("renewal extends a valid lease but not an expired one", () => {
+  let clockMs = 0;
+  const lock = createLockService({ leaseMs: 1_000, now: () => clockMs });
+  const lease = lock.acquire("worker-a");
+  clockMs = 900;
+  const renewed = lock.renew(lease);
+  assert.equal(renewed.expiresAtMs, 1_900);
+  assert.equal(renewed.token, lease.token);
+  clockMs = 1_500;
+  assert.equal(lock.acquire("worker-b"), null);
+  clockMs = 2_000; // expired, and nobody has taken over yet
+  assert.equal(lock.renew(renewed), null);
+  const reacquired = lock.acquire("worker-a");
+  assert.equal(reacquired.token, lease.token + 1);
+});
+
+test("a restarted lock service resumes above its old tokens", () => {
+  const before = createLockService({ initialToken: 40 });
+  assert.equal(before.acquire("worker-a").token, 41);
+  // The service restarts and is told the last token it issued, so no
+  // token is ever repeated for a resource that remembers 41.
+  const after = createLockService({
+    initialToken: before.stats().lastIssuedToken,
+  });
+  assert.equal(after.acquire("worker-b").token, 42);
+});
+
+test("fencing example rejects invalid configuration and writes", () => {
+  assert.throws(() => createLockService({ leaseMs: 0 }), TypeError);
+  assert.throws(() => createLockService({ initialToken: -1 }), TypeError);
+  assert.throws(() => createLockService({ initialToken: 1.5 }), TypeError);
+  assert.throws(() => createFencedResource({ fencing: "yes" }), TypeError);
+  const lock = createLockService();
+  assert.throws(() => lock.acquire(""), TypeError);
+  const resource = createFencedResource();
+  assert.throws(
+    () => resource.write({ owner: "a", token: 0, value: 1 }),
+    TypeError,
+  );
+  assert.throws(
+    () => resource.write({ owner: "", token: 1, value: 1 }),
+    TypeError,
+  );
+});
