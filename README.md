@@ -20,6 +20,7 @@ but Node.js.
 | [Cache Stampede](examples/cache-stampede/) | One expired key, a thousand rebuilds, and the defences that stop the herd | `node examples/cache-stampede/demo.js` |
 | [Dead Letter Queues](examples/dead-letter-queues/) | Poison messages set aside intact after a retry limit, then replayed after the fix | `node examples/dead-letter-queues/demo.js` |
 | [Fencing Tokens](examples/fencing-tokens/) | A stale lock owner wakes up and writes, and the resource refuses its older token | `node examples/fencing-tokens/demo.js` |
+| [Timeouts and Time Budgets](examples/timeouts-time-budgets/) | One shared budget every hop and retry spends from, so late work stops instead of piling up | `node examples/timeouts-time-budgets/demo.js` |
 
 ## Run the tests
 

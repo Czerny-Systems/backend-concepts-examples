@@ -650,3 +650,223 @@ test("fencing example rejects invalid configuration and writes", () => {
     TypeError,
   );
 });
+
+import {
+  createTimeBudget,
+  callWithTimeout,
+  retryWithinBudget,
+  TimeoutError,
+  BudgetExhaustedError,
+} from "../examples/timeouts-time-budgets/time-budget.js";
+
+test("remaining time only shrinks and never goes negative", () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  assert.equal(budget.remainingMs(), 2_000);
+  assert.equal(budget.deadlineMs(), 2_000);
+  clockMs = 700;
+  assert.equal(budget.elapsedMs(), 700);
+  assert.equal(budget.remainingMs(), 1_300);
+  assert.equal(budget.expired(), false);
+  clockMs = 5_000; // long past the deadline
+  assert.equal(budget.remainingMs(), 0);
+  assert.equal(budget.expired(), true);
+  assert.equal(budget.hasAtLeast(1), false);
+});
+
+test("an absolute deadline works the way downstream services receive it", () => {
+  let clockMs = 10_000;
+  const budget = createTimeBudget({ deadlineMs: 12_000, now: () => clockMs });
+  assert.equal(budget.totalMs, 2_000);
+  clockMs = 11_500;
+  assert.equal(budget.remainingMs(), 500);
+  assert.throws(
+    () => createTimeBudget({ deadlineMs: 9_000, now: () => clockMs }),
+    TypeError,
+  );
+});
+
+test("allocation is capped by the hop, the budget, and the reserve", () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  // The hop's own five second cap loses to what is left after reserve.
+  assert.equal(budget.allocate({ capMs: 5_000, reserveMs: 200 }), 1_800);
+  // A tighter cap wins when the budget can afford it.
+  assert.equal(budget.allocate({ capMs: 500, reserveMs: 200 }), 500);
+  clockMs = 1_600;
+  // 400 ms left, 200 of it reserve, so 200 is all a hop may take.
+  assert.equal(budget.allocate({ capMs: 5_000, reserveMs: 200 }), 200);
+  // Below the minimum worth starting, the answer is fail fast.
+  assert.equal(
+    budget.allocate({ capMs: 5_000, reserveMs: 200, minimumMs: 300 }),
+    null,
+  );
+});
+
+test("a child budget can never outlive its parent", () => {
+  let clockMs = 0;
+  const parent = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  clockMs = 700;
+  const child = parent.child({ capMs: 5_000, reserveMs: 200 });
+  assert.equal(child.totalMs, 1_100);
+  assert.ok(child.deadlineMs() <= parent.deadlineMs() - 200);
+  clockMs = 1_900;
+  assert.equal(parent.child({ reserveMs: 200, minimumMs: 300 }), null);
+});
+
+test("a call the budget cannot fund is refused before it starts", async () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  clockMs = 1_900;
+  let started = false;
+  await assert.rejects(
+    () =>
+      callWithTimeout(
+        async () => {
+          started = true;
+          return "done";
+        },
+        { budget, timeoutMs: 5_000, reserveMs: 200, minimumMs: 300 },
+      ),
+    BudgetExhaustedError,
+  );
+  assert.equal(started, false);
+});
+
+test("a fast call resolves and is told the timeout it was granted", async () => {
+  const budget = createTimeBudget({ totalMs: 2_000 });
+  const value = await callWithTimeout(
+    async ({ timeoutMs, signal }) => {
+      assert.equal(timeoutMs, 500);
+      assert.equal(signal.aborted, false);
+      return "payload";
+    },
+    { budget, timeoutMs: 500 },
+  );
+  assert.equal(value, "payload");
+});
+
+test("a slow call times out, gets the abort signal, and its late finish changes nothing", async () => {
+  let aborted = false;
+  let finishedLate = false;
+  const slow = ({ signal }) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      setTimeout(() => {
+        finishedLate = true;
+        resolve("too late");
+      }, 60);
+    });
+  await assert.rejects(
+    () => callWithTimeout(slow, { timeoutMs: 10 }),
+    (error) => error instanceof TimeoutError && error.timeoutMs === 10,
+  );
+  assert.equal(aborted, true);
+  // The timeout said the caller stopped waiting, not that the work
+  // stopped. The operation still completes on its own schedule.
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(finishedLate, true);
+});
+
+test("retries succeed inside the budget, pauses charged", async () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  let failuresLeft = 2;
+  const result = await retryWithinBudget(
+    async () => {
+      clockMs += 500;
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error("dependency unavailable");
+      }
+      return "payload";
+    },
+    {
+      budget,
+      maxAttempts: 5,
+      perAttemptMs: 500,
+      backoffMs: 100,
+      reserveMs: 200,
+      minimumMs: 300,
+      sleep: async (ms) => {
+        clockMs += ms;
+      },
+    },
+  );
+  assert.deepEqual(result, { value: "payload", attempts: 3 });
+  // Three 500 ms attempts and two 100 ms pauses, all from one budget.
+  assert.equal(budget.elapsedMs(), 1_700);
+  assert.equal(budget.remainingMs(), 300);
+});
+
+test("retries stop when the next attempt cannot fit in the budget", async () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  await assert.rejects(
+    () =>
+      retryWithinBudget(
+        async () => {
+          clockMs += 500;
+          throw new Error("dependency unavailable");
+        },
+        {
+          budget,
+          maxAttempts: 5,
+          perAttemptMs: 500,
+          backoffMs: 100,
+          reserveMs: 200,
+          minimumMs: 300,
+          sleep: async (ms) => {
+            clockMs += ms;
+          },
+        },
+      ),
+    (error) =>
+      error instanceof BudgetExhaustedError &&
+      error.attempts === 3 &&
+      error.remainingMs === 300 &&
+      error.cause.message === "dependency unavailable",
+  );
+  assert.equal(clockMs, 1_700);
+});
+
+test("a success that arrives after its allocation is discarded as a timeout", async () => {
+  let clockMs = 0;
+  const budget = createTimeBudget({ totalMs: 2_000, now: () => clockMs });
+  let attempts = 0;
+  const result = await retryWithinBudget(
+    async () => {
+      attempts += 1;
+      // First attempt overruns its 500 ms allocation before answering.
+      clockMs += attempts === 1 ? 800 : 200;
+      return attempts === 1 ? "stale answer" : "fresh answer";
+    },
+    {
+      budget,
+      maxAttempts: 3,
+      perAttemptMs: 500,
+      backoffMs: 0,
+      sleep: async () => {},
+    },
+  );
+  assert.deepEqual(result, { value: "fresh answer", attempts: 2 });
+});
+
+test("time budget example rejects invalid configuration", async () => {
+  assert.throws(() => createTimeBudget({ totalMs: 0 }), TypeError);
+  assert.throws(() => createTimeBudget({}), TypeError);
+  const budget = createTimeBudget({ totalMs: 1_000 });
+  assert.throws(() => budget.allocate({ reserveMs: -1 }), TypeError);
+  assert.throws(() => budget.allocate({ minimumMs: 0 }), TypeError);
+  await assert.rejects(() => callWithTimeout(async () => {}, {}), TypeError);
+  await assert.rejects(
+    () => retryWithinBudget(async () => {}, { maxAttempts: 3 }),
+    TypeError,
+  );
+  await assert.rejects(
+    () => retryWithinBudget(async () => {}, { budget, maxAttempts: 0 }),
+    TypeError,
+  );
+});
