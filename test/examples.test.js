@@ -870,3 +870,216 @@ test("time budget example rejects invalid configuration", async () => {
     TypeError,
   );
 });
+
+import {
+  createCircuitBreaker,
+  CircuitOpenError,
+} from "../examples/circuit-breakers/circuit-breaker.js";
+
+function makeBreaker(clock, overrides = {}) {
+  return createCircuitBreaker({
+    name: "payments",
+    failureThreshold: 3,
+    windowMs: 10_000,
+    cooldownMs: 30_000,
+    now: () => clock.ms,
+    ...overrides,
+  });
+}
+
+const fail = async () => {
+  throw new Error("provider timed out");
+};
+
+test("circuit breaker opens at the threshold and rejects without calling", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock);
+  await assert.rejects(() => breaker.execute(fail), /timed out/);
+  await assert.rejects(() => breaker.execute(fail), /timed out/);
+  assert.equal(breaker.state(), "closed");
+  await assert.rejects(() => breaker.execute(fail), /timed out/);
+  assert.equal(breaker.state(), "open");
+
+  let attempted = 0;
+  await assert.rejects(
+    () =>
+      breaker.execute(async () => {
+        attempted += 1;
+        return "should never run";
+      }),
+    (error) =>
+      error instanceof CircuitOpenError &&
+      error.state === "open" &&
+      error.retryAfterMs === 30_000,
+  );
+  assert.equal(attempted, 0);
+  const snapshot = breaker.snapshot();
+  assert.equal(snapshot.counters.failures, 3);
+  assert.equal(snapshot.counters.rejected, 1);
+});
+
+test("circuit breaker fallback answers for failures and rejections", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock, { failureThreshold: 1 });
+  const fallback = (error) => `fallback after ${error.name}`;
+  assert.equal(
+    await breaker.execute(fail, { fallback }),
+    "fallback after Error",
+  );
+  assert.equal(breaker.state(), "open");
+  assert.equal(
+    await breaker.execute(async () => "never runs", { fallback }),
+    "fallback after CircuitOpenError",
+  );
+  assert.equal(breaker.snapshot().counters.fallbacksRun, 2);
+});
+
+test("circuit breaker failures expire out of the window", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock);
+  await assert.rejects(() => breaker.execute(fail));
+  clock.ms = 6_000;
+  await assert.rejects(() => breaker.execute(fail));
+  // The first failure is now older than the ten second window, so
+  // this third failure is only the second one that still counts.
+  clock.ms = 11_000;
+  await assert.rejects(() => breaker.execute(fail));
+  assert.equal(breaker.state(), "closed");
+  assert.equal(breaker.snapshot().failuresInWindow, 2);
+});
+
+test("a failed half open trial reopens and restarts the cooldown", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock, { failureThreshold: 1 });
+  await assert.rejects(() => breaker.execute(fail));
+  clock.ms = 29_999;
+  assert.equal(breaker.state(), "open");
+  assert.equal(breaker.snapshot().retryAfterMs, 1);
+  clock.ms = 30_000;
+  assert.equal(breaker.state(), "half-open");
+  await assert.rejects(() => breaker.execute(fail), /timed out/);
+  assert.equal(breaker.state(), "open");
+  // The cooldown restarted at the failed trial, not at the first open.
+  assert.equal(breaker.snapshot().retryAfterMs, 30_000);
+  clock.ms = 59_999;
+  assert.equal(breaker.state(), "open");
+  clock.ms = 60_000;
+  assert.equal(breaker.state(), "half-open");
+});
+
+test("closing needs the configured number of trial successes", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock, {
+    failureThreshold: 1,
+    halfOpenSuccessesToClose: 2,
+  });
+  await assert.rejects(() => breaker.execute(fail));
+  clock.ms = 30_000;
+  assert.equal(await breaker.execute(async () => "ok"), "ok");
+  assert.equal(breaker.state(), "half-open");
+  assert.equal(await breaker.execute(async () => "ok"), "ok");
+  assert.equal(breaker.state(), "closed");
+  // A recovered dependency starts with a clean record.
+  assert.equal(breaker.snapshot().failuresInWindow, 0);
+});
+
+test("half open trial concurrency is limited, extras fail fast", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock, { failureThreshold: 1 });
+  await assert.rejects(() => breaker.execute(fail));
+  clock.ms = 30_000;
+
+  let releaseTrial;
+  const trial = breaker.execute(
+    () =>
+      new Promise((resolve) => {
+        releaseTrial = () => resolve("recovered");
+      }),
+  );
+  let attempted = 0;
+  await assert.rejects(
+    () =>
+      breaker.execute(async () => {
+        attempted += 1;
+        return "should never run";
+      }),
+    (error) =>
+      error instanceof CircuitOpenError && error.state === "half-open",
+  );
+  assert.equal(attempted, 0);
+  releaseTrial();
+  assert.equal(await trial, "recovered");
+  assert.equal(breaker.state(), "closed");
+});
+
+test("errors the predicate excludes do not count against the dependency", async () => {
+  const clock = { ms: 0 };
+  const breaker = makeBreaker(clock, {
+    isFailure: (error) => error.status !== 404,
+  });
+  const notFound = async () => {
+    const error = new Error("no such payment");
+    error.status = 404;
+    throw error;
+  };
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(() => breaker.execute(notFound), /no such/);
+  }
+  assert.equal(breaker.state(), "closed");
+  const snapshot = breaker.snapshot();
+  assert.equal(snapshot.failuresInWindow, 0);
+  assert.equal(snapshot.counters.notCountedErrors, 5);
+  assert.equal(snapshot.counters.failures, 0);
+});
+
+test("one dependency's breaker does not affect another's", async () => {
+  const clock = { ms: 0 };
+  const payments = makeBreaker(clock, { failureThreshold: 1 });
+  const search = makeBreaker(clock, { name: "search" });
+  await assert.rejects(() => payments.execute(fail));
+  assert.equal(payments.state(), "open");
+  assert.equal(await search.execute(async () => "results"), "results");
+  assert.equal(search.state(), "closed");
+});
+
+test("circuit breaker reports state changes for metrics and alerts", async () => {
+  const clock = { ms: 0 };
+  const transitions = [];
+  const breaker = makeBreaker(clock, {
+    failureThreshold: 1,
+    onStateChange: ({ name, from, to }) =>
+      transitions.push(`${name}: ${from} -> ${to}`),
+  });
+  await assert.rejects(() => breaker.execute(fail));
+  clock.ms = 30_000;
+  await breaker.execute(async () => "ok");
+  assert.deepEqual(transitions, [
+    "payments: closed -> open",
+    "payments: open -> half-open",
+    "payments: half-open -> closed",
+  ]);
+});
+
+test("circuit breaker rejects invalid configuration", async () => {
+  assert.throws(() => createCircuitBreaker({ name: "" }), TypeError);
+  assert.throws(
+    () => createCircuitBreaker({ failureThreshold: 0 }),
+    TypeError,
+  );
+  assert.throws(() => createCircuitBreaker({ windowMs: 0 }), TypeError);
+  assert.throws(() => createCircuitBreaker({ cooldownMs: -1 }), TypeError);
+  assert.throws(
+    () => createCircuitBreaker({ halfOpenMaxConcurrentTrials: 0 }),
+    TypeError,
+  );
+  assert.throws(
+    () => createCircuitBreaker({ isFailure: "yes" }),
+    TypeError,
+  );
+  const breaker = createCircuitBreaker();
+  await assert.rejects(() => breaker.execute("not a function"), TypeError);
+  await assert.rejects(
+    () => breaker.execute(async () => "ok", { fallback: "stale" }),
+    TypeError,
+  );
+});
