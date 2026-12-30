@@ -1083,3 +1083,327 @@ test("circuit breaker rejects invalid configuration", async () => {
     TypeError,
   );
 });
+
+import {
+  createPageComposer,
+  CoreSectionError,
+  PRESSURE,
+} from "../examples/graceful-degradation/graceful-degradation.js";
+
+function makePage(clock, overrides = {}) {
+  return createPageComposer({
+    now: () => clock.ms,
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "suggestions",
+        shedAtPressure: PRESSURE.ELEVATED,
+        load: async () => "suggestions live",
+        fallback: "plain list",
+      },
+      { name: "reviews", load: async () => "reviews live" },
+    ],
+    ...overrides,
+  });
+}
+
+test("a healthy page renders complete with every section ok", async () => {
+  const page = makePage({ ms: 0 });
+  const result = await page.render();
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.degraded, []);
+  assert.equal(result.sections.rooms.value, "rooms live");
+  assert.equal(result.sections.suggestions.status, "ok");
+});
+
+test("an optional failure degrades to its fallback, core unaffected", async () => {
+  const clock = { ms: 0 };
+  const reported = [];
+  const page = createPageComposer({
+    now: () => clock.ms,
+    onDegraded: ({ name, reason }) => reported.push(`${name}:${reason}`),
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "suggestions",
+        load: async () => {
+          throw new Error("recommendation service unavailable");
+        },
+        fallback: "plain list",
+      },
+    ],
+  });
+  const result = await page.render();
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.degraded, ["suggestions"]);
+  assert.equal(result.sections.rooms.value, "rooms live");
+  assert.equal(result.sections.suggestions.value, "plain list");
+  assert.equal(result.sections.suggestions.reason, "error");
+  assert.match(result.sections.suggestions.errorMessage, /unavailable/);
+  assert.deepEqual(reported, ["suggestions:error"]);
+});
+
+test("without a fallback the last good value serves, labelled with its age", async () => {
+  const clock = { ms: 0 };
+  let reviewsUp = true;
+  const page = createPageComposer({
+    now: () => clock.ms,
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "reviews",
+        load: async () => {
+          if (!reviewsUp) throw new Error("review service unavailable");
+          return "reviews live";
+        },
+      },
+    ],
+  });
+  await page.render();
+  reviewsUp = false;
+  clock.ms = 300_000;
+  const result = await page.render();
+  assert.equal(result.sections.reviews.value, "reviews live");
+  assert.equal(result.sections.reviews.status, "degraded");
+  assert.equal(result.sections.reviews.cachedAgeMs, 300_000);
+});
+
+test("a section with no fallback and no cache degrades to null, not a guess", async () => {
+  const page = createPageComposer({
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "reviews",
+        load: async () => {
+          throw new Error("down");
+        },
+      },
+    ],
+  });
+  const result = await page.render();
+  assert.equal(result.sections.reviews.value, null);
+  assert.equal(result.sections.reviews.cachedAgeMs, undefined);
+});
+
+test("a slow optional section times out into its fallback and is aborted", async () => {
+  let aborted = false;
+  const page = createPageComposer({
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "map",
+        timeoutMs: 10,
+        load: (signal) =>
+          new Promise((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+            });
+            setTimeout(() => resolve("live map"), 60);
+          }),
+        fallback: "static address block",
+      },
+    ],
+  });
+  const result = await page.render();
+  assert.equal(result.sections.map.value, "static address block");
+  assert.equal(result.sections.map.reason, "timeout");
+  assert.equal(aborted, true);
+  assert.equal(result.sections.rooms.status, "ok");
+});
+
+test("pressure sheds optional sections in order without calling them", async () => {
+  let suggestionCalls = 0;
+  let reviewCalls = 0;
+  const page = createPageComposer({
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "suggestions",
+        shedAtPressure: PRESSURE.ELEVATED,
+        load: async () => {
+          suggestionCalls += 1;
+          return "suggestions live";
+        },
+        fallback: "plain list",
+      },
+      {
+        name: "reviews",
+        shedAtPressure: PRESSURE.SEVERE,
+        load: async () => {
+          reviewCalls += 1;
+          return "reviews live";
+        },
+        fallback: "reviews paused",
+      },
+    ],
+  });
+  page.setPressure(PRESSURE.ELEVATED);
+  let result = await page.render();
+  assert.equal(result.sections.suggestions.reason, "shed");
+  assert.equal(result.sections.reviews.status, "ok");
+  assert.equal(suggestionCalls, 0);
+  assert.equal(reviewCalls, 1);
+
+  page.setPressure(PRESSURE.SEVERE);
+  result = await page.render();
+  assert.deepEqual(result.degraded, ["suggestions", "reviews"]);
+  assert.equal(result.sections.rooms.value, "rooms live");
+  assert.equal(reviewCalls, 1);
+
+  page.setPressure(PRESSURE.NORMAL);
+  result = await page.render();
+  assert.equal(result.complete, true);
+});
+
+test("the manual switch disables an optional section and refuses the core", async () => {
+  let calls = 0;
+  const page = createPageComposer({
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "suggestions",
+        load: async () => {
+          calls += 1;
+          return "suggestions live";
+        },
+        fallback: "plain list",
+      },
+    ],
+  });
+  page.setEnabled("suggestions", false);
+  const result = await page.render();
+  assert.equal(result.sections.suggestions.reason, "disabled");
+  assert.equal(calls, 0);
+  assert.equal(page.isEnabled("suggestions"), false);
+  assert.throws(() => page.setEnabled("rooms", false), TypeError);
+  assert.throws(() => page.setEnabled("nope", false), TypeError);
+  page.setEnabled("suggestions", true);
+  assert.equal((await page.render()).complete, true);
+});
+
+test("a core failure fails the whole render and names the section", async () => {
+  const page = createPageComposer({
+    sections: [
+      {
+        name: "rooms",
+        core: true,
+        load: async () => {
+          throw new Error("room inventory unavailable");
+        },
+      },
+      { name: "suggestions", load: async () => "suggestions live" },
+    ],
+  });
+  await assert.rejects(
+    () => page.render(),
+    (error) => {
+      assert.ok(error instanceof CoreSectionError);
+      assert.equal(error.sectionName, "rooms");
+      assert.match(error.message, /room inventory unavailable/);
+      return true;
+    },
+  );
+});
+
+test("a fallback function receives the reason, error, and cached value", async () => {
+  const clock = { ms: 0 };
+  let up = true;
+  const seen = [];
+  const page = createPageComposer({
+    now: () => clock.ms,
+    sections: [
+      { name: "rooms", core: true, load: async () => "rooms live" },
+      {
+        name: "reviews",
+        load: async () => {
+          if (!up) throw new Error("down");
+          return "reviews live";
+        },
+        fallback: (context) => {
+          seen.push(context);
+          return `cached: ${context.cachedValue}`;
+        },
+      },
+    ],
+  });
+  await page.render();
+  up = false;
+  clock.ms = 60_000;
+  const result = await page.render();
+  assert.equal(result.sections.reviews.value, "cached: reviews live");
+  assert.equal(seen[0].reason, "error");
+  assert.equal(seen[0].cachedAgeMs, 60_000);
+  assert.match(seen[0].error.message, /down/);
+});
+
+test("stats count renders, successes, and degradations by reason", async () => {
+  const clock = { ms: 0 };
+  const page = makePage(clock);
+  await page.render();
+  page.setPressure(PRESSURE.ELEVATED);
+  await page.render();
+  const stats = page.stats();
+  assert.equal(stats.rooms.renders, 2);
+  assert.equal(stats.rooms.successes, 2);
+  assert.deepEqual(stats.suggestions.degradedByReason, { shed: 1 });
+  assert.equal(stats.suggestions.lastDegradedAtMs, 0);
+  stats.suggestions.degradedByReason.shed = 99;
+  assert.equal(page.stats().suggestions.degradedByReason.shed, 1);
+});
+
+test("graceful degradation rejects contradictory or incomplete ranking", async () => {
+  assert.throws(() => createPageComposer({ sections: [] }), TypeError);
+  assert.throws(
+    () =>
+      createPageComposer({
+        sections: [{ name: "only", load: async () => 1 }],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      createPageComposer({
+        sections: [
+          { name: "rooms", core: true, load: async () => 1, fallback: "x" },
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      createPageComposer({
+        sections: [
+          {
+            name: "rooms",
+            core: true,
+            load: async () => 1,
+            shedAtPressure: PRESSURE.SEVERE,
+          },
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      createPageComposer({
+        sections: [
+          { name: "rooms", core: true, load: async () => 1 },
+          { name: "rooms", load: async () => 2 },
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      createPageComposer({
+        sections: [
+          { name: "rooms", core: true, load: async () => 1 },
+          { name: "map", load: async () => 2, timeoutMs: 0 },
+        ],
+      }),
+    TypeError,
+  );
+  const page = makePage({ ms: 0 });
+  assert.throws(() => page.setPressure(99), TypeError);
+  assert.throws(() => page.setEnabled("suggestions", "off"), TypeError);
+});
