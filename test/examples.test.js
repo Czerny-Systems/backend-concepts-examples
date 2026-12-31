@@ -1407,3 +1407,236 @@ test("graceful degradation rejects contradictory or incomplete ranking", async (
   assert.throws(() => page.setPressure(99), TypeError);
   assert.throws(() => page.setEnabled("suggestions", "off"), TypeError);
 });
+
+import {
+  createFeatureFlags,
+  bucketFor,
+  FLAG_KIND,
+  FALLBACK,
+} from "../examples/feature-flags-kill-switches/feature-flags.js";
+
+function makeFlags(clock = { ms: 0 }, overrides = {}) {
+  return createFeatureFlags({
+    now: () => clock.ms,
+    definitions: [
+      {
+        name: "live-recommendations",
+        owner: "booking-team",
+        kind: FLAG_KIND.OPS,
+        enabled: true,
+        safeDefault: false,
+        allowedActors: ["on-call"],
+      },
+      {
+        name: "fraud-checks",
+        owner: "payments-team",
+        kind: FLAG_KIND.OPS,
+        enabled: true,
+        safeDefault: true,
+        allowedActors: ["payments-lead"],
+      },
+      {
+        name: "new-checkout",
+        owner: "booking-team",
+        kind: FLAG_KIND.RELEASE,
+        enabled: true,
+        safeDefault: false,
+        rolloutPercent: 25,
+        expiresAtMs: 14 * 24 * 60 * 60 * 1000,
+        allowedActors: ["on-call"],
+      },
+    ],
+    ...overrides,
+  });
+}
+
+test("kill switch turns a feature off for the next request, no deploy", () => {
+  const flags = makeFlags();
+  assert.equal(flags.isEnabled("live-recommendations"), true);
+  flags.setEnabled("live-recommendations", false, {
+    actor: "on-call",
+    reason: "overloading the database",
+  });
+  assert.equal(flags.isEnabled("live-recommendations"), false);
+  // Other features are untouched by the flip.
+  assert.equal(flags.isEnabled("fraud-checks"), true);
+});
+
+test("only named actors may flip, and every flip needs a reason", () => {
+  const flags = makeFlags();
+  assert.throws(
+    () =>
+      flags.setEnabled("fraud-checks", false, {
+        actor: "intern",
+        reason: "testing",
+      }),
+    /may not flip/,
+  );
+  assert.throws(
+    () =>
+      flags.setEnabled("live-recommendations", false, {
+        actor: "on-call",
+        reason: "  ",
+      }),
+    TypeError,
+  );
+  assert.equal(flags.auditLog().length, 0);
+});
+
+test("every flip lands in the audit log with actor, reason, and values", () => {
+  const clock = { ms: 1000 };
+  const flags = makeFlags(clock);
+  flags.setEnabled("live-recommendations", false, {
+    actor: "on-call",
+    reason: "incident",
+  });
+  clock.ms = 2000;
+  flags.setEnabled("live-recommendations", true, {
+    actor: "on-call",
+    reason: "fixed",
+  });
+  assert.deepEqual(flags.auditLog(), [
+    {
+      flag: "live-recommendations",
+      actor: "on-call",
+      reason: "incident",
+      previous: true,
+      enabled: false,
+      atMs: 1000,
+    },
+    {
+      flag: "live-recommendations",
+      actor: "on-call",
+      reason: "fixed",
+      previous: false,
+      enabled: true,
+      atMs: 2000,
+    },
+  ]);
+});
+
+test("an unreachable flag source falls back to each flag's safe default", async () => {
+  const alerts = [];
+  const flags = makeFlags(
+    { ms: 0 },
+    { onUnavailable: (error) => alerts.push(error.message) },
+  );
+  const result = await flags.refresh(async () => {
+    throw new Error("config service timeout");
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(alerts, ["config service timeout"]);
+  // Optional feature fails off, protection fails on.
+  assert.deepEqual(flags.evaluate("live-recommendations"), {
+    name: "live-recommendations",
+    enabled: false,
+    source: "safe-default",
+    reason: "flag is off",
+  });
+  assert.equal(flags.evaluate("fraud-checks").enabled, true);
+  assert.equal(flags.evaluate("fraud-checks").source, "safe-default");
+  // A successful refresh restores current values.
+  await flags.refresh(async () => ({}));
+  assert.equal(flags.evaluate("live-recommendations").source, "current");
+  assert.equal(flags.isEnabled("live-recommendations"), true);
+});
+
+test("last-known fallback keeps serving the last fetched value", async () => {
+  const flags = createFeatureFlags({
+    definitions: [
+      {
+        name: "search-ranking",
+        owner: "search-team",
+        kind: FLAG_KIND.OPS,
+        enabled: false,
+        safeDefault: false,
+        fallback: FALLBACK.LAST_KNOWN,
+        allowedActors: ["on-call"],
+      },
+    ],
+  });
+  await flags.refresh(async () => ({ "search-ranking": { enabled: true } }));
+  await flags.refresh(async () => {
+    throw new Error("down");
+  });
+  const result = flags.evaluate("search-ranking");
+  assert.equal(result.enabled, true);
+  assert.equal(result.source, "last-known");
+});
+
+test("rollout bucketing is stable and raising the percent only adds subjects", async () => {
+  const flags = makeFlags();
+  const subjects = Array.from({ length: 200 }, (_, i) => `guest-${i}`);
+  const inAt25 = subjects.filter((s) => flags.isEnabled("new-checkout", s));
+  // Same subject, same answer, every time.
+  for (const subject of subjects) {
+    assert.equal(
+      flags.isEnabled("new-checkout", subject),
+      inAt25.includes(subject),
+    );
+    assert.equal(bucketFor("new-checkout", subject), bucketFor("new-checkout", subject));
+  }
+  await flags.refresh(async () => ({
+    "new-checkout": { enabled: true, rolloutPercent: 50 },
+  }));
+  const inAt50 = subjects.filter((s) => flags.isEnabled("new-checkout", s));
+  assert.ok(inAt25.every((s) => inAt50.includes(s)));
+  assert.ok(inAt50.length > inAt25.length);
+  // The kill switch overrides the rollout for everyone at once.
+  flags.setEnabled("new-checkout", false, {
+    actor: "on-call",
+    reason: "checkout errors",
+  });
+  assert.equal(subjects.some((s) => flags.isEnabled("new-checkout", s)), false);
+});
+
+test("expired temporary flags are reported for removal, oldest first", () => {
+  const clock = { ms: 20 * 24 * 60 * 60 * 1000 };
+  const flags = makeFlags(clock);
+  const expired = flags.expiredFlags();
+  assert.equal(expired.length, 1);
+  assert.equal(expired[0].name, "new-checkout");
+  assert.equal(expired[0].owner, "booking-team");
+  assert.equal(expired[0].overdueMs, 6 * 24 * 60 * 60 * 1000);
+});
+
+test("unknown flags and incomplete definitions fail loud", () => {
+  const flags = makeFlags();
+  assert.throws(() => flags.isEnabled("live-recomendations"), TypeError);
+  assert.throws(
+    () =>
+      flags.setEnabled("nope", false, { actor: "on-call", reason: "x" }),
+    TypeError,
+  );
+  const base = {
+    name: "x",
+    owner: "team",
+    kind: FLAG_KIND.OPS,
+    enabled: true,
+    safeDefault: false,
+    allowedActors: ["on-call"],
+  };
+  assert.throws(
+    () => createFeatureFlags({ definitions: [{ ...base, owner: "" }] }),
+    TypeError,
+  );
+  assert.throws(
+    () => createFeatureFlags({ definitions: [{ ...base, safeDefault: undefined }] }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      createFeatureFlags({
+        definitions: [{ ...base, kind: FLAG_KIND.RELEASE }],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () => createFeatureFlags({ definitions: [base, base] }),
+    TypeError,
+  );
+  assert.throws(
+    () => createFeatureFlags({ definitions: [{ ...base, rolloutPercent: 101 }] }),
+    TypeError,
+  );
+});

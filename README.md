@@ -23,6 +23,7 @@ but Node.js.
 | [Timeouts and Time Budgets](examples/timeouts-time-budgets/) | One shared budget every hop and retry spends from, so late work stops instead of piling up | `node examples/timeouts-time-budgets/demo.js` |
 | [Circuit Breakers](examples/circuit-breakers/) | Stop calling a failing dependency, fail fast with a fallback, then test recovery with trial requests | `node examples/circuit-breakers/demo.js` |
 | [Graceful Degradation](examples/graceful-degradation/) | Protect the core, let the extras bend: ranked sections, honest fallbacks, shedding under pressure | `node examples/graceful-degradation/demo.js` |
+| [Feature Flags as Kill Switches](examples/feature-flags-kill-switches/) | Turn a bad feature off without a deploy: per-flag safe defaults, guarded flips, audit log, expiring release flags | `node examples/feature-flags-kill-switches/demo.js` |
 
 ## Run the tests
 
