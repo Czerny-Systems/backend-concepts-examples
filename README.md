@@ -24,6 +24,7 @@ but Node.js.
 | [Circuit Breakers](examples/circuit-breakers/) | Stop calling a failing dependency, fail fast with a fallback, then test recovery with trial requests | `node examples/circuit-breakers/demo.js` |
 | [Graceful Degradation](examples/graceful-degradation/) | Protect the core, let the extras bend: ranked sections, honest fallbacks, shedding under pressure | `node examples/graceful-degradation/demo.js` |
 | [Feature Flags as Kill Switches](examples/feature-flags-kill-switches/) | Turn a bad feature off without a deploy: per-flag safe defaults, guarded flips, audit log, expiring release flags | `node examples/feature-flags-kill-switches/demo.js` |
+| [Audit Logs](examples/audit-logs/) | Who changed what, from what, to what: append-only hash-chained entries, refused attempts recorded, secrets masked | `node examples/audit-logs/demo.js` |
 
 ## Run the tests
 

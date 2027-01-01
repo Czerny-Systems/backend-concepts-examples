@@ -1640,3 +1640,110 @@ test("unknown flags and incomplete definitions fail loud", () => {
     TypeError,
   );
 });
+
+import {
+  createAuditLog,
+  verifyEntries,
+  OUTCOME,
+} from "../examples/audit-logs/audit-log.js";
+
+function makeAuditLog(clock = { ms: 0 }) {
+  const audit = createAuditLog({ now: () => clock.ms });
+  audit.record({
+    actor: "manager-dana",
+    action: "refund.approve",
+    target: "reservation:R-1042",
+    outcome: OUTCOME.SUCCESS,
+    source: "admin-console",
+    before: { refundUsd: 0 },
+    after: { refundUsd: 180 },
+    reason: "hot water outage",
+  });
+  clock.ms += 60 * 60 * 1000;
+  audit.record({
+    actor: "clerk-sam",
+    action: "rate.update",
+    target: "rate-plan:weekend-king",
+    outcome: OUTCOME.DENIED,
+    before: { nightlyUsd: 240 },
+    after: { nightlyUsd: 310 },
+  });
+  return audit;
+}
+
+test("audit entries answer who, what, target, outcome, before and after", () => {
+  const audit = makeAuditLog();
+  const [refund] = audit.query({ action: "refund.approve" });
+  assert.equal(refund.actor, "manager-dana");
+  assert.equal(refund.target, "reservation:R-1042");
+  assert.equal(refund.outcome, "success");
+  assert.equal(refund.before.refundUsd, 0);
+  assert.equal(refund.after.refundUsd, 180);
+  assert.equal(refund.sequence, 1);
+  // Refused attempts are recorded and queryable on their own.
+  const denied = audit.query({ outcome: OUTCOME.DENIED });
+  assert.equal(denied.length, 1);
+  assert.equal(denied[0].actor, "clerk-sam");
+  assert.deepEqual(audit.verify(), { ok: true, entriesChecked: 2 });
+});
+
+test("editing an old entry breaks the chain at that entry", () => {
+  const audit = makeAuditLog();
+  const tampered = audit.entries();
+  tampered[0].after.refundUsd = 18;
+  const result = verifyEntries(tampered);
+  assert.equal(result.ok, false);
+  assert.equal(result.brokenAt, 1);
+  // Removing an entry is caught too: the sequence no longer lines up.
+  const shortened = audit.entries().slice(1);
+  assert.equal(verifyEntries(shortened).ok, false);
+  // The stored log itself is untouched by edits to handed-out copies.
+  assert.equal(audit.entries()[0].after.refundUsd, 180);
+  assert.equal(audit.verify().ok, true);
+});
+
+test("secrets are masked before storage, at any depth", () => {
+  const audit = createAuditLog({ sensitiveFields: ["loyaltyPin"] });
+  audit.record({
+    actor: "guest-ana",
+    action: "account.password-reset",
+    target: "account:guest-ana",
+    outcome: OUTCOME.SUCCESS,
+    after: {
+      password: "hunter2",
+      payment: { cardNumber: "4242", brand: "visa" },
+      loyaltyPin: "1234",
+    },
+  });
+  const [entry] = audit.entries();
+  assert.equal(entry.after.password, "[redacted]");
+  assert.equal(entry.after.payment.cardNumber, "[redacted]");
+  assert.equal(entry.after.payment.brand, "visa");
+  assert.equal(entry.after.loyaltyPin, "[redacted]");
+  assert.equal(JSON.stringify(entry).includes("hunter2"), false);
+});
+
+test("incomplete audit entries fail loud", () => {
+  const audit = createAuditLog();
+  const base = {
+    actor: "manager-dana",
+    action: "refund.approve",
+    target: "reservation:R-1042",
+    outcome: OUTCOME.SUCCESS,
+  };
+  assert.throws(() => audit.record({ ...base, actor: " " }), TypeError);
+  assert.throws(() => audit.record({ ...base, action: "" }), TypeError);
+  assert.throws(() => audit.record({ ...base, target: undefined }), TypeError);
+  assert.throws(() => audit.record({ ...base, outcome: "ok" }), TypeError);
+  assert.equal(audit.entries().length, 0);
+});
+
+test("expired entries are reported for disposal, not deleted", () => {
+  const clock = { ms: 0 };
+  const audit = makeAuditLog(clock);
+  const dayMs = 24 * 60 * 60 * 1000;
+  clock.ms += 400 * dayMs;
+  assert.equal(audit.expiredEntries(365 * dayMs).length, 2);
+  assert.equal(audit.entries().length, 2);
+  assert.equal(audit.verify().ok, true);
+});
